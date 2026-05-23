@@ -712,6 +712,7 @@ pub fn remove_installed_translation(config: &mut Config, slug: &str) -> Result<S
             .first()
             .map_or_else(String::new, |translation| translation.slug.clone());
     }
+    config.clear_mode_translation_slug(&removed.slug);
     let active_translation = config.active_translation.clone();
     config.set_active_translation(&active_translation);
     config::write_config(config)?;

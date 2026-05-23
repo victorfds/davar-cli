@@ -20,7 +20,11 @@ pub enum Command {
     Read(ReadArgs),
     Show(ShowArgs),
     ConfigShow,
-    Help,
+    ConfigTranslations,
+    ConfigSetTranslation(ConfigSetTranslationArgs),
+    ConfigClearTranslation(ConfigClearTranslationArgs),
+    ConfigChooseTranslations,
+    Help(HelpTopic),
     Version,
 }
 
@@ -41,6 +45,25 @@ pub struct ReadArgs {
 pub struct ShowArgs {
     pub reference: Option<Reference>,
     pub mode: Option<DisplayMode>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelpTopic {
+    Global,
+    Setup,
+    Show,
+    Config,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigSetTranslationArgs {
+    pub mode: DisplayMode,
+    pub translation: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigClearTranslationArgs {
+    pub mode: DisplayMode,
 }
 
 impl Cli {
@@ -68,14 +91,16 @@ impl Cli {
         }
 
         let command = match raw[0].as_str() {
-            "-h" | "--help" | "help" => Command::Help,
+            "-h" | "--help" | "help" => Command::Help(HelpTopic::Global),
             "-V" | "--version" | "version" => Command::Version,
+            "setup" if has_help_flag(&raw[1..]) => Command::Help(HelpTopic::Setup),
             "setup" => Command::Setup(parse_setup_args(&raw[1..])?),
             "read" => Command::Read(ReadArgs {
                 reference: parse_reference_args(&raw[1..])?,
             }),
+            "show" if has_help_flag(&raw[1..]) => Command::Help(HelpTopic::Show),
             "show" => Command::Show(parse_show_args(&raw[1..])?),
-            "config" if raw.get(1).map(String::as_str) == Some("show") => Command::ConfigShow,
+            "config" => parse_config_args(&raw[1..])?,
             _ => Command::Show(parse_show_args(&raw)?),
         };
 
@@ -96,14 +121,69 @@ USAGE:
   davar-cli read [REFERENCE]
   davar-cli show [REFERENCE] [--mode random|sequential|weekly]
   davar-cli config show
+  davar-cli config translations
+  davar-cli config set-translation --mode random|sequential|weekly --translation SLUG_OR_TITLE
+  davar-cli config clear-translation --mode random|sequential|weekly
+  davar-cli config choose-translations
 
 GLOBAL OPTIONS:
   --style simple|boxed|minimal|colorful
   --no-color
+  -h, --help
+  -V, --version
 
 NOTES:
   Running without arguments opens the setup wizard when texts are missing,
-  otherwise it opens the interactive Ratatui reader.
+  otherwise it opens the interactive reader.
+"#
+}
+
+pub fn setup_help_text() -> &'static str {
+    r#"davar-cli setup
+
+USAGE:
+  davar-cli setup --scope torah|tanakh [--translation TITLE ...] [--list] [--force]
+
+OPTIONS:
+  --scope torah|tanakh
+  --translation TITLE
+  --list
+  --force
+  -h, --help
+"#
+}
+
+pub fn show_help_text() -> &'static str {
+    r#"davar-cli show
+
+USAGE:
+  davar-cli show [REFERENCE] [--mode random|sequential|weekly]
+
+EXAMPLES:
+  davar-cli show Genesis 1:1
+  davar-cli show --mode random
+  davar-cli show --mode sequential
+  davar-cli show --mode weekly
+
+OPTIONS:
+  --mode random|sequential|weekly
+  -h, --help
+"#
+}
+
+pub fn config_help_text() -> &'static str {
+    r#"davar-cli config
+
+USAGE:
+  davar-cli config show
+  davar-cli config translations
+  davar-cli config set-translation --mode random|sequential|weekly --translation SLUG_OR_TITLE
+  davar-cli config clear-translation --mode random|sequential|weekly
+  davar-cli config choose-translations
+
+NOTES:
+  Use `davar-cli config translations` to list installed translation slugs.
+  The slug is the recommended value for per-mode translation settings.
 "#
 }
 
@@ -137,6 +217,68 @@ fn parse_show_args(args: &[String]) -> Result<ShowArgs, DavarError> {
         reference: parse_reference_args(&raw)?,
         mode,
     })
+}
+
+fn parse_config_args(args: &[String]) -> Result<Command, DavarError> {
+    if args.is_empty() || has_help_flag(args) || args[0] == "help" {
+        return Ok(Command::Help(HelpTopic::Config));
+    }
+
+    match args[0].as_str() {
+        "show" => {
+            reject_unparsed(&args[1..])?;
+            Ok(Command::ConfigShow)
+        }
+        "translations" => {
+            reject_unparsed(&args[1..])?;
+            Ok(Command::ConfigTranslations)
+        }
+        "set-translation" => parse_config_set_translation_args(&args[1..]),
+        "clear-translation" => parse_config_clear_translation_args(&args[1..]),
+        "choose-translations" => {
+            reject_unparsed(&args[1..])?;
+            Ok(Command::ConfigChooseTranslations)
+        }
+        command => Err(DavarError::InvalidCli(format!(
+            "unsupported config command `{command}`; run `davar-cli config --help`"
+        ))),
+    }
+}
+
+fn parse_config_set_translation_args(args: &[String]) -> Result<Command, DavarError> {
+    let mut raw = args.to_vec();
+    let mode = take_option(&mut raw, "--mode")?
+        .map(|value| DisplayMode::from_str(&value))
+        .transpose()?
+        .ok_or_else(|| DavarError::InvalidCli("missing `--mode`".to_owned()))?;
+    let translation = take_option(&mut raw, "--translation")?
+        .ok_or_else(|| DavarError::InvalidCli("missing `--translation`".to_owned()))?;
+
+    reject_unparsed(&raw)?;
+
+    Ok(Command::ConfigSetTranslation(ConfigSetTranslationArgs {
+        mode,
+        translation,
+    }))
+}
+
+fn parse_config_clear_translation_args(args: &[String]) -> Result<Command, DavarError> {
+    let mut raw = args.to_vec();
+    let mode = take_option(&mut raw, "--mode")?
+        .map(|value| DisplayMode::from_str(&value))
+        .transpose()?
+        .ok_or_else(|| DavarError::InvalidCli("missing `--mode`".to_owned()))?;
+
+    reject_unparsed(&raw)?;
+
+    Ok(Command::ConfigClearTranslation(
+        ConfigClearTranslationArgs { mode },
+    ))
+}
+
+fn has_help_flag(args: &[String]) -> bool {
+    args.iter()
+        .any(|value| matches!(value.as_str(), "-h" | "--help"))
 }
 
 fn take_flag(args: &mut Vec<String>, flag: &str) -> bool {
@@ -192,7 +334,7 @@ fn reject_unparsed(args: &[String]) -> Result<(), DavarError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cli, Command};
+    use super::{Cli, Command, ConfigClearTranslationArgs, ConfigSetTranslationArgs, HelpTopic};
     use crate::verse::{DisplayMode, Reference, TextScope};
 
     #[test]
@@ -229,6 +371,61 @@ mod tests {
                 mode: Some(DisplayMode::Weekly),
             })
         );
+    }
+
+    #[test]
+    fn parse_should_accept_show_help() {
+        let cli = Cli::parse_from(["show", "--help"]).expect("cli should parse");
+
+        assert_eq!(cli.command, Command::Help(HelpTopic::Show));
+    }
+
+    #[test]
+    fn parse_should_accept_config_set_translation() {
+        let cli = Cli::parse_from([
+            "config",
+            "set-translation",
+            "--mode",
+            "random",
+            "--translation",
+            "jps",
+        ])
+        .expect("cli should parse");
+
+        assert_eq!(
+            cli.command,
+            Command::ConfigSetTranslation(ConfigSetTranslationArgs {
+                mode: DisplayMode::Random,
+                translation: "jps".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn parse_should_accept_config_clear_translation() {
+        let cli = Cli::parse_from(["config", "clear-translation", "--mode", "weekly"])
+            .expect("cli should parse");
+
+        assert_eq!(
+            cli.command,
+            Command::ConfigClearTranslation(ConfigClearTranslationArgs {
+                mode: DisplayMode::Weekly,
+            })
+        );
+    }
+
+    #[test]
+    fn parse_should_accept_config_translations() {
+        let cli = Cli::parse_from(["config", "translations"]).expect("cli should parse");
+
+        assert_eq!(cli.command, Command::ConfigTranslations);
+    }
+
+    #[test]
+    fn parse_should_accept_config_choose_translations() {
+        let cli = Cli::parse_from(["config", "choose-translations"]).expect("cli should parse");
+
+        assert_eq!(cli.command, Command::ConfigChooseTranslations);
     }
 
     #[test]

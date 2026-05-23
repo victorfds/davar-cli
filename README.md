@@ -30,6 +30,7 @@ Screenshots are rendered with GNU FreeMono, the terminal font used for the captu
 - See each installed translation scope, for example `[english; 6/39 books; partial]`.
 - Search interactively with `rg` when available.
 - Use `random`, `sequential`, or `weekly` display modes for single-verse output.
+- Configure a different installed translation for each non-interactive display mode.
 - Store texts locally for offline reading.
 - Track download progress for translations.
 
@@ -113,7 +114,13 @@ davar-cli show Genesis 1:1
 davar-cli show --mode random
 davar-cli show --mode sequential
 davar-cli show --mode weekly
+davar-cli --help
+davar-cli show --help
 davar-cli config show
+davar-cli config translations
+davar-cli config set-translation --mode random --translation "the-holy-scriptures-a-new-translation-jps-1917"
+davar-cli config clear-translation --mode random
+davar-cli config choose-translations
 ```
 
 Without arguments, `davar-cli` opens the setup wizard when texts are missing. After setup, it opens the interactive reader.
@@ -172,6 +179,28 @@ Each sequential display advances by one verse.
 
 `weekly` fetches the weekly reading from Sefaria's calendar API. It uses the diaspora calendar by default and advances within the weekly range. If the API is unavailable, Davar tries to reuse the last cached weekly reference.
 
+Each non-interactive mode can use its own installed translation. List the installed translation slugs with:
+
+```bash
+davar-cli config translations
+```
+
+Then assign the slug to a mode:
+
+```bash
+davar-cli config set-translation --mode random --translation "the-holy-scriptures-a-new-translation-jps-1917"
+davar-cli config set-translation --mode sequential --translation "king-james-version"
+davar-cli config set-translation --mode weekly --translation "sefaria-community-translation"
+```
+
+You can also configure the three modes with an interactive prompt:
+
+```bash
+davar-cli config choose-translations
+```
+
+Explicit references such as `davar-cli show Genesis 1:1` keep using the active reader translation.
+
 ## Reading Options
 
 `content_mode` controls which text appears:
@@ -228,6 +257,11 @@ hebrew_marks = "vowels"
 reader_layout = "stacked"
 show_reference = true
 auto_align_by_direction = true
+
+[mode_translations]
+random = "the-holy-scriptures-a-new-translation-jps-1917"
+sequential = "the-holy-scriptures-a-new-translation-jps-1917"
+weekly = "the-holy-scriptures-a-new-translation-jps-1917"
 ```
 
 Older configuration files stay compatible. New coverage fields default to zero and are hydrated from installed translation files when possible.

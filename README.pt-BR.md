@@ -46,7 +46,13 @@ davar-cli show Genesis 1:1
 davar-cli show --mode random
 davar-cli show --mode sequential
 davar-cli show --mode weekly
+davar-cli --help
+davar-cli show --help
 davar-cli config show
+davar-cli config translations
+davar-cli config set-translation --mode random --translation "the-holy-scriptures-a-new-translation-jps-1917"
+davar-cli config clear-translation --mode random
+davar-cli config choose-translations
 ```
 
 Para ter sempre a palavra visivel ao abrir o terminal, adicione um versiculo aleatorio na inicializacao do shell:
@@ -76,6 +82,28 @@ davar-cli setup \
 ```
 
 No leitor interativo, pressione `t` para trocar, instalar ou remover traducoes. O popup mostra a cobertura da traducao instalada, por exemplo `[english; 6/39 books; partial]` ou `[english; 39/39 books; complete]`.
+
+Para saber quais valores usar nas traducoes por modo, liste as traducoes instaladas:
+
+```bash
+davar-cli config translations
+```
+
+O valor recomendado e o `slug` exibido na listagem. Cada modo nao interativo pode usar uma traducao diferente:
+
+```bash
+davar-cli config set-translation --mode random --translation "the-holy-scriptures-a-new-translation-jps-1917"
+davar-cli config set-translation --mode sequential --translation "sefaria-community-translation"
+davar-cli config set-translation --mode weekly --translation "publicado-em-5784-saymon-pires-da-silva-pt"
+```
+
+Tambem e possivel configurar os tres modos em uma sequencia interativa:
+
+```bash
+davar-cli config choose-translations
+```
+
+Referencias explicitas, como `davar-cli show Genesis 1:1`, continuam usando a traducao ativa do leitor.
 
 A busca interativa usa [`rg`](https://github.com/BurntSushi/ripgrep) quando disponivel.
 

@@ -44,6 +44,10 @@ pub enum DisplayMode {
     Weekly,
 }
 
+impl DisplayMode {
+    pub const ALL: [Self; 3] = [Self::Random, Self::Sequential, Self::Weekly];
+}
+
 impl fmt::Display for DisplayMode {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {

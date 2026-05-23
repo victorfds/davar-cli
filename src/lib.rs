@@ -12,7 +12,12 @@ pub mod tui;
 pub mod verse;
 pub mod weekly;
 
-use cli::{Cli, Command, SetupArgs, ShowArgs};
+use std::io::{self, BufRead, Write};
+
+use cli::{
+    Cli, Command, ConfigClearTranslationArgs, ConfigSetTranslationArgs, HelpTopic, SetupArgs,
+    ShowArgs,
+};
 use config::Config;
 use data::VerseStore;
 use display::{current_terminal_width, render_verse, RenderOptions};
@@ -29,8 +34,8 @@ pub struct RunOutput {
 
 pub fn run(cli: Cli, interactive: bool) -> Result<RunOutput, DavarError> {
     match cli.command {
-        Command::Help => Ok(RunOutput {
-            stdout: cli::help_text().to_owned(),
+        Command::Help(topic) => Ok(RunOutput {
+            stdout: help_text_for_topic(topic).to_owned(),
             warnings: Vec::new(),
         }),
         Command::Version => Ok(RunOutput {
@@ -38,6 +43,10 @@ pub fn run(cli: Cli, interactive: bool) -> Result<RunOutput, DavarError> {
             warnings: Vec::new(),
         }),
         Command::ConfigShow => show_config(cli.no_color),
+        Command::ConfigTranslations => list_installed_translations(),
+        Command::ConfigSetTranslation(args) => set_mode_translation(args),
+        Command::ConfigClearTranslation(args) => clear_mode_translation(args),
+        Command::ConfigChooseTranslations => choose_mode_translations(interactive),
         Command::Setup(args) => setup_from_args(args, interactive),
         Command::Show(args) => display_selected_verse(args, cli.no_color, cli.style),
         Command::Read(args) => {
@@ -62,6 +71,15 @@ pub fn run(cli: Cli, interactive: bool) -> Result<RunOutput, DavarError> {
     }
 }
 
+fn help_text_for_topic(topic: HelpTopic) -> &'static str {
+    match topic {
+        HelpTopic::Global => cli::help_text(),
+        HelpTopic::Setup => cli::setup_help_text(),
+        HelpTopic::Show => cli::show_help_text(),
+        HelpTopic::Config => cli::config_help_text(),
+    }
+}
+
 fn show_config(no_color: bool) -> Result<RunOutput, DavarError> {
     let config = Config::load_or_default()?;
     let stdout = format!(
@@ -74,6 +92,180 @@ fn show_config(no_color: bool) -> Result<RunOutput, DavarError> {
         stdout,
         warnings: Vec::new(),
     })
+}
+
+fn list_installed_translations() -> Result<RunOutput, DavarError> {
+    let config = Config::load_or_default()?;
+
+    Ok(RunOutput {
+        stdout: format_installed_translations(&config),
+        warnings: Vec::new(),
+    })
+}
+
+fn set_mode_translation(args: ConfigSetTranslationArgs) -> Result<RunOutput, DavarError> {
+    let mut config = Config::load_or_default()?;
+    let slug = config.set_mode_translation_from_value(args.mode, &args.translation)?;
+    config::write_config(&config)?;
+
+    Ok(RunOutput {
+        stdout: format!("Set {mode} translation to `{slug}`\n", mode = args.mode),
+        warnings: Vec::new(),
+    })
+}
+
+fn clear_mode_translation(args: ConfigClearTranslationArgs) -> Result<RunOutput, DavarError> {
+    let mut config = Config::load_or_default()?;
+    config.clear_mode_translation(args.mode);
+    config::write_config(&config)?;
+
+    Ok(RunOutput {
+        stdout: format!("Cleared {mode} translation\n", mode = args.mode),
+        warnings: Vec::new(),
+    })
+}
+
+fn choose_mode_translations(interactive: bool) -> Result<RunOutput, DavarError> {
+    if !interactive {
+        return Err(DavarError::InvalidCli(
+            "`davar-cli config choose-translations` requires an interactive terminal".to_owned(),
+        ));
+    }
+
+    let mut config = Config::load_or_default()?;
+    if config.installed_translations.is_empty() {
+        return Err(DavarError::InvalidCli(
+            "no installed translations were found".to_owned(),
+        ));
+    }
+
+    let stdin = io::stdin();
+    let mut reader = stdin.lock();
+    let stdout = io::stdout();
+    let mut writer = stdout.lock();
+
+    choose_mode_translations_with_io(&mut config, &mut reader, &mut writer)?;
+    config::write_config(&config)?;
+
+    Ok(RunOutput {
+        stdout: "Mode translations updated\n".to_owned(),
+        warnings: Vec::new(),
+    })
+}
+
+fn choose_mode_translations_with_io<R: BufRead, W: Write>(
+    config: &mut Config,
+    reader: &mut R,
+    writer: &mut W,
+) -> Result<(), DavarError> {
+    writeln!(writer, "{}", format_installed_translations(config))
+        .map_err(|source| terminal_io_error("failed to write prompt", source))?;
+
+    for mode in DisplayMode::ALL {
+        choose_mode_translation_with_io(config, mode, reader, writer)?;
+    }
+
+    Ok(())
+}
+
+fn choose_mode_translation_with_io<R: BufRead, W: Write>(
+    config: &mut Config,
+    mode: DisplayMode,
+    reader: &mut R,
+    writer: &mut W,
+) -> Result<(), DavarError> {
+    loop {
+        let current = config
+            .mode_translations
+            .get(mode)
+            .and_then(|slug| config.translation_config_for_slug(slug))
+            .map_or("none", |translation| translation.slug.as_str());
+        write!(
+            writer,
+            "Choose translation for {mode} [1-{}, slug/title, 0 clear, Enter keep: {current}]: ",
+            config.installed_translations.len()
+        )
+        .map_err(|source| terminal_io_error("failed to write prompt", source))?;
+        writer
+            .flush()
+            .map_err(|source| terminal_io_error("failed to flush prompt", source))?;
+
+        let mut input = String::new();
+        let read = reader
+            .read_line(&mut input)
+            .map_err(|source| terminal_io_error("failed to read prompt input", source))?;
+        if read == 0 {
+            return Ok(());
+        }
+
+        let value = input.trim();
+        if value.is_empty() {
+            return Ok(());
+        }
+        if value == "0" || value.eq_ignore_ascii_case("clear") {
+            config.clear_mode_translation(mode);
+            return Ok(());
+        }
+        if let Ok(index) = value.parse::<usize>() {
+            if index > 0 {
+                if let Some(translation) = config.installed_translations.get(index - 1) {
+                    let slug = translation.slug.clone();
+                    config.set_mode_translation_from_value(mode, &slug)?;
+                    return Ok(());
+                }
+            }
+            writeln!(writer, "Invalid selection `{value}`")
+                .map_err(|source| terminal_io_error("failed to write prompt", source))?;
+            continue;
+        }
+        match config.set_mode_translation_from_value(mode, value) {
+            Ok(_) => return Ok(()),
+            Err(error) => writeln!(writer, "{error}")
+                .map_err(|source| terminal_io_error("failed to write prompt", source))?,
+        }
+    }
+}
+
+fn terminal_io_error(context: &str, source: io::Error) -> DavarError {
+    DavarError::Terminal(format!("{context}: {source}"))
+}
+
+fn format_installed_translations(config: &Config) -> String {
+    let mut output = String::from(
+        "Installed translations:\nUse the `slug` value for per-mode translation settings.\n",
+    );
+    if config.installed_translations.is_empty() {
+        output.push_str("  none\n");
+        return output;
+    }
+
+    for (index, translation) in config.installed_translations.iter().enumerate() {
+        let coverage = translation
+            .coverage_summary()
+            .unwrap_or_else(|| format!("{}; coverage unknown", translation.language_label));
+        output.push_str(&format!(
+            "  {}. {}\n     slug: {}\n     {}\n",
+            index + 1,
+            translation.version_title,
+            translation.slug,
+            coverage
+        ));
+    }
+
+    output.push_str("\nMode translations:\n");
+    for mode in DisplayMode::ALL {
+        let value = config
+            .mode_translations
+            .get(mode)
+            .and_then(|slug| config.translation_config_for_slug(slug))
+            .map_or_else(
+                || "active translation".to_owned(),
+                |translation| translation.slug.clone(),
+            );
+        output.push_str(&format!("  {mode}: {value}\n"));
+    }
+
+    output
 }
 
 fn setup_from_args(args: SetupArgs, interactive: bool) -> Result<RunOutput, DavarError> {
@@ -152,6 +344,7 @@ fn display_selected_verse(
 ) -> Result<RunOutput, DavarError> {
     let mut config = Config::load_or_default()?;
     config.apply_show_overrides(style, args.mode);
+    apply_automatic_mode_translation(&mut config, args.reference.is_none());
     let store = VerseStore::load(&config)?;
     let mut warnings = Vec::new();
     let verse_index = if let Some(reference) = args.reference {
@@ -180,6 +373,20 @@ fn display_selected_verse(
         stdout: render_verse(verse, &config, options),
         warnings,
     })
+}
+
+fn apply_automatic_mode_translation(config: &mut Config, automatic: bool) {
+    if !automatic {
+        return;
+    }
+
+    let mode = config.display_mode;
+    if let Some(slug) = config
+        .resolved_translation_slug_for_mode(mode)
+        .map(ToOwned::to_owned)
+    {
+        config.set_active_translation(&slug);
+    }
 }
 
 fn selected_index_for_mode(store: &VerseStore, mode: DisplayMode) -> Result<usize, DavarError> {
@@ -299,10 +506,11 @@ fn empty_output() -> RunOutput {
 #[cfg(test)]
 mod tests {
     use crate::{
+        apply_automatic_mode_translation,
         cli::{Cli, Command},
-        config::Config,
+        config::{Config, ModeTranslationConfig, TranslationConfig},
         data::VerseStore,
-        reader_index_from_state, selected_index_for_mode,
+        format_installed_translations, reader_index_from_state, selected_index_for_mode,
         state::AppState,
         texts::{NormalizedBook, NormalizedChapter, NormalizedText, NormalizedVerse},
         verse::{DisplayMode, Reference, TextDirection, TextScope},
@@ -312,7 +520,7 @@ mod tests {
     fn run_should_return_help_without_requiring_installed_texts() {
         let output = crate::run(
             Cli {
-                command: Command::Help,
+                command: Command::Help(crate::cli::HelpTopic::Global),
                 no_color: true,
                 style: None,
             },
@@ -321,6 +529,88 @@ mod tests {
         .expect("help should succeed");
 
         assert!(output.stdout.contains("davar-cli setup"));
+    }
+
+    #[test]
+    fn format_installed_translations_should_show_slug_values() {
+        let config = Config {
+            installed_translations: vec![TranslationConfig {
+                slug: "jps".to_owned(),
+                language_label: "english".to_owned(),
+                version_title: "JPS".to_owned(),
+                covered_books: 5,
+                total_books: 5,
+                ..TranslationConfig::default()
+            }],
+            mode_translations: ModeTranslationConfig {
+                random: Some("jps".to_owned()),
+                ..ModeTranslationConfig::default()
+            },
+            ..Config::default()
+        };
+
+        let output = format_installed_translations(&config);
+
+        assert!(output.contains("slug: jps"));
+        assert!(output.contains("random: jps"));
+    }
+
+    #[test]
+    fn apply_automatic_mode_translation_should_use_mode_translation() {
+        let mut config = Config {
+            active_translation: "active".to_owned(),
+            display_mode: DisplayMode::Random,
+            installed_translations: vec![
+                TranslationConfig {
+                    slug: "active".to_owned(),
+                    version_title: "Active".to_owned(),
+                    ..TranslationConfig::default()
+                },
+                TranslationConfig {
+                    slug: "mode".to_owned(),
+                    version_title: "Mode".to_owned(),
+                    ..TranslationConfig::default()
+                },
+            ],
+            mode_translations: ModeTranslationConfig {
+                random: Some("mode".to_owned()),
+                ..ModeTranslationConfig::default()
+            },
+            ..Config::default()
+        };
+
+        apply_automatic_mode_translation(&mut config, true);
+
+        assert_eq!(config.active_translation, "mode");
+    }
+
+    #[test]
+    fn apply_automatic_mode_translation_should_keep_reference_translation() {
+        let mut config = Config {
+            active_translation: "active".to_owned(),
+            display_mode: DisplayMode::Random,
+            installed_translations: vec![
+                TranslationConfig {
+                    slug: "active".to_owned(),
+                    version_title: "Active".to_owned(),
+                    ..TranslationConfig::default()
+                },
+                TranslationConfig {
+                    slug: "mode".to_owned(),
+                    version_title: "Mode".to_owned(),
+                    ..TranslationConfig::default()
+                },
+            ],
+            mode_translations: ModeTranslationConfig {
+                random: Some("mode".to_owned()),
+                ..ModeTranslationConfig::default()
+            },
+            ..Config::default()
+        };
+
+        apply_automatic_mode_translation(&mut config, false);
+
+        assert_eq!(config.active_translation, "active");
     }
 
     #[test]

@@ -1,6 +1,6 @@
 [package]
 name = "davar-cli"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT"
 description = "Read Hebrew Tanakh text with configurable Sefaria translations in your terminal."

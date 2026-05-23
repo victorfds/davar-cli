@@ -169,12 +169,45 @@ impl TranslationConfig {
     }
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModeTranslationConfig {
+    pub random: Option<String>,
+    pub sequential: Option<String>,
+    pub weekly: Option<String>,
+}
+
+impl ModeTranslationConfig {
+    pub fn is_empty(&self) -> bool {
+        self.random.is_none() && self.sequential.is_none() && self.weekly.is_none()
+    }
+
+    pub fn get(&self, mode: DisplayMode) -> Option<&str> {
+        match mode {
+            DisplayMode::Random => self.random.as_deref(),
+            DisplayMode::Sequential => self.sequential.as_deref(),
+            DisplayMode::Weekly => self.weekly.as_deref(),
+        }
+        .filter(|slug| !slug.trim().is_empty())
+    }
+
+    fn set(&mut self, mode: DisplayMode, slug: Option<String>) {
+        match mode {
+            DisplayMode::Random => self.random = slug,
+            DisplayMode::Sequential => self.sequential = slug,
+            DisplayMode::Weekly => self.weekly = slug,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub scope: TextScope,
     pub installed_translations: Vec<TranslationConfig>,
     pub active_translation: String,
+    #[serde(skip_serializing_if = "ModeTranslationConfig::is_empty")]
+    pub mode_translations: ModeTranslationConfig,
     #[serde(skip_serializing)]
     pub translation_language: String,
     #[serde(skip_serializing)]
@@ -203,6 +236,7 @@ impl Default for Config {
             scope: TextScope::Torah,
             installed_translations: Vec::new(),
             active_translation: String::new(),
+            mode_translations: ModeTranslationConfig::default(),
             translation_language: "english".to_owned(),
             translation_version_title: "The Holy Scriptures: A New Translation (JPS 1917)"
                 .to_owned(),
@@ -277,6 +311,7 @@ impl Config {
         }
 
         self.sync_legacy_translation_fields();
+        self.normalize_mode_translations(&[]);
     }
 
     pub fn to_toml_string(&self) -> Result<String, DavarError> {
@@ -318,6 +353,66 @@ impl Config {
         true
     }
 
+    pub fn translation_config_for_slug(&self, slug: &str) -> Option<&TranslationConfig> {
+        self.installed_translations
+            .iter()
+            .find(|translation| translation.slug == slug)
+    }
+
+    pub fn resolve_installed_translation_slug(&self, value: &str) -> Option<&str> {
+        let value = value.trim();
+        if value.is_empty() {
+            return None;
+        }
+
+        self.installed_translations
+            .iter()
+            .find(|translation| {
+                translation.slug == value || translation.version_title.eq_ignore_ascii_case(value)
+            })
+            .map(|translation| translation.slug.as_str())
+    }
+
+    pub fn set_mode_translation_from_value(
+        &mut self,
+        mode: DisplayMode,
+        value: &str,
+    ) -> Result<String, DavarError> {
+        let Some(slug) = self.resolve_installed_translation_slug(value) else {
+            return Err(DavarError::InvalidCli(format!(
+                "translation `{value}` is not installed; run `davar-cli config translations` to list installed values"
+            )));
+        };
+        let slug = slug.to_owned();
+        self.mode_translations.set(mode, Some(slug.clone()));
+
+        Ok(slug)
+    }
+
+    pub fn clear_mode_translation(&mut self, mode: DisplayMode) {
+        self.mode_translations.set(mode, None);
+    }
+
+    pub fn clear_mode_translation_slug(&mut self, slug: &str) {
+        for mode in DisplayMode::ALL {
+            if self.mode_translations.get(mode) == Some(slug) {
+                self.clear_mode_translation(mode);
+            }
+        }
+    }
+
+    pub fn resolved_translation_slug_for_mode(&self, mode: DisplayMode) -> Option<&str> {
+        self.mode_translations
+            .get(mode)
+            .filter(|slug| self.translation_config_for_slug(slug).is_some())
+            .or_else(|| self.resolve_installed_translation_slug(&self.active_translation))
+            .or_else(|| {
+                self.installed_translations
+                    .first()
+                    .map(|translation| translation.slug.as_str())
+            })
+    }
+
     pub fn show_hebrew(&self) -> bool {
         self.content_mode.show_hebrew()
     }
@@ -354,7 +449,7 @@ impl Config {
             }
         }
 
-        self.normalize_translation_slugs();
+        let slug_migrations = self.normalize_translation_slugs();
         self.hydrate_translation_coverage_from_installed_texts();
 
         if self.active_translation.trim().is_empty()
@@ -369,12 +464,13 @@ impl Config {
                 .map_or_else(String::new, |translation| translation.slug.clone());
         }
 
+        self.normalize_mode_translations(&slug_migrations);
         self.sync_legacy_translation_fields();
     }
 
-    fn normalize_translation_slugs(&mut self) {
+    fn normalize_translation_slugs(&mut self) -> Vec<(String, String)> {
         if self.installed_translations.is_empty() {
-            return;
+            return Vec::new();
         }
 
         let previous_active = self.active_translation.clone();
@@ -385,17 +481,49 @@ impl Config {
             .collect::<Vec<_>>();
         let slugs = crate::texts::unique_translation_slugs(&options);
         let mut next_active = None;
+        let mut migrations = Vec::new();
 
         for (translation, slug) in self.installed_translations.iter_mut().zip(slugs) {
+            let previous_slug = translation.slug.clone();
             if translation.slug == previous_active {
                 next_active = Some(slug.clone());
             }
-            translation.slug = slug;
+            translation.slug = slug.clone();
+            if previous_slug != slug {
+                migrations.push((previous_slug, slug));
+            }
         }
 
         if let Some(active) = next_active {
             self.active_translation = active;
         }
+
+        migrations
+    }
+
+    fn normalize_mode_translations(&mut self, slug_migrations: &[(String, String)]) {
+        for mode in DisplayMode::ALL {
+            let normalized = self
+                .mode_translations
+                .get(mode)
+                .and_then(|value| self.normalized_mode_translation_value(value, slug_migrations));
+            self.mode_translations.set(mode, normalized);
+        }
+    }
+
+    fn normalized_mode_translation_value(
+        &self,
+        value: &str,
+        slug_migrations: &[(String, String)],
+    ) -> Option<String> {
+        if let Some(slug) = self.resolve_installed_translation_slug(value) {
+            return Some(slug.to_owned());
+        }
+
+        slug_migrations
+            .iter()
+            .find(|(previous, _)| previous == value)
+            .map(|(_, slug)| slug.clone())
     }
 
     fn hydrate_translation_coverage_from_installed_texts(&mut self) {
@@ -541,7 +669,7 @@ fn persist_normalized_config(
 mod tests {
     use super::{
         translation_coverage_from_normalized_text, write_default_config, Config, DisplayStyle,
-        TranslationConfig, WeeklyCalendar,
+        ModeTranslationConfig, TranslationConfig, WeeklyCalendar,
     };
     use crate::verse::{DisplayMode, TextScope};
 
@@ -614,6 +742,35 @@ translation_source = "https://www.sefaria.org"
 
         assert!(toml.contains("covered_books = 39"));
         assert!(toml.contains("total_books = 39"));
+    }
+
+    #[test]
+    fn mode_translations_should_serialize_configured_slugs() {
+        let config = Config {
+            mode_translations: ModeTranslationConfig {
+                random: Some("jps".to_owned()),
+                sequential: Some("sefaria-community".to_owned()),
+                weekly: None,
+            },
+            ..Config::default()
+        };
+
+        let toml = config
+            .to_toml_string()
+            .expect("config should serialize mode translations");
+
+        assert!(toml.contains("[mode_translations]"));
+        assert!(toml.contains("random = \"jps\""));
+        assert!(toml.contains("sequential = \"sefaria-community\""));
+    }
+
+    #[test]
+    fn mode_translations_should_omit_empty_table() {
+        let toml = Config::default()
+            .to_toml_string()
+            .expect("default config should serialize");
+
+        assert!(!toml.contains("[mode_translations]"));
     }
 
     #[test]
@@ -717,6 +874,104 @@ translation_source = "https://www.sefaria.org"
         assert_eq!(
             config.active_translation,
             "publicado-em-5784-saymon-pires-da-silva-pt"
+        );
+    }
+
+    #[test]
+    fn normalize_after_load_should_normalize_mode_translation_title_to_slug() {
+        let mut config = Config {
+            installed_translations: vec![TranslationConfig {
+                slug: "jps".to_owned(),
+                version_title: "JPS".to_owned(),
+                ..TranslationConfig::default()
+            }],
+            mode_translations: ModeTranslationConfig {
+                random: Some("JPS".to_owned()),
+                ..ModeTranslationConfig::default()
+            },
+            ..Config::default()
+        };
+
+        config.normalize_after_load();
+
+        assert_eq!(config.mode_translations.random.as_deref(), Some("jps"));
+    }
+
+    #[test]
+    fn normalize_after_load_should_clear_missing_mode_translation() {
+        let mut config = Config {
+            installed_translations: vec![TranslationConfig {
+                slug: "jps".to_owned(),
+                version_title: "JPS".to_owned(),
+                ..TranslationConfig::default()
+            }],
+            mode_translations: ModeTranslationConfig {
+                weekly: Some("missing".to_owned()),
+                ..ModeTranslationConfig::default()
+            },
+            ..Config::default()
+        };
+
+        config.normalize_after_load();
+
+        assert_eq!(config.mode_translations.weekly, None);
+    }
+
+    #[test]
+    fn set_mode_translation_from_value_should_accept_installed_title() {
+        let mut config = Config {
+            installed_translations: vec![TranslationConfig {
+                slug: "jps".to_owned(),
+                version_title: "JPS".to_owned(),
+                ..TranslationConfig::default()
+            }],
+            ..Config::default()
+        };
+
+        let slug = config
+            .set_mode_translation_from_value(DisplayMode::Sequential, "JPS")
+            .expect("installed title should resolve");
+
+        assert_eq!(slug, "jps");
+        assert_eq!(config.mode_translations.sequential.as_deref(), Some("jps"));
+    }
+
+    #[test]
+    fn clear_mode_translation_slug_should_clear_matching_modes() {
+        let mut config = Config {
+            mode_translations: ModeTranslationConfig {
+                random: Some("jps".to_owned()),
+                sequential: Some("other".to_owned()),
+                weekly: Some("jps".to_owned()),
+            },
+            ..Config::default()
+        };
+
+        config.clear_mode_translation_slug("jps");
+
+        assert_eq!(config.mode_translations.random, None);
+        assert_eq!(
+            config.mode_translations.sequential.as_deref(),
+            Some("other")
+        );
+        assert_eq!(config.mode_translations.weekly, None);
+    }
+
+    #[test]
+    fn resolved_translation_slug_for_mode_should_fallback_to_active_translation() {
+        let config = Config {
+            active_translation: "active".to_owned(),
+            installed_translations: vec![TranslationConfig {
+                slug: "active".to_owned(),
+                version_title: "Active".to_owned(),
+                ..TranslationConfig::default()
+            }],
+            ..Config::default()
+        };
+
+        assert_eq!(
+            config.resolved_translation_slug_for_mode(DisplayMode::Weekly),
+            Some("active")
         );
     }
 
