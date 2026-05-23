@@ -1,0 +1,23 @@
+/target/
+
+# Local editor and OS files
+.DS_Store
+*.swp
+*.swo
+*.rs.bk
+/.idea/
+/.vscode/
+
+# Local runtime data and scratch output
+/.cache/
+/.playwright-mcp/
+/tmp/
+/coverage/
+/.davar-cli/
+/texts/
+/config.toml
+
+# Environment files
+.env
+.env.*
+!.env.example
