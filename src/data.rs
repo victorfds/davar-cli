@@ -32,10 +32,18 @@ impl VerseRecord {
         format!("{} / {}", self.book_transliterated, self.reference)
     }
 
-    pub fn translation_for(&self, active_slug: &str) -> Option<&VerseTranslation> {
+    pub fn exact_translation_for(&self, slug: &str) -> Option<&VerseTranslation> {
         self.translations
             .iter()
-            .find(|translation| translation.slug == active_slug)
+            .find(|translation| translation.slug == slug)
+    }
+
+    pub fn has_translation(&self, slug: &str) -> bool {
+        self.exact_translation_for(slug).is_some()
+    }
+
+    pub fn translation_for(&self, active_slug: &str) -> Option<&VerseTranslation> {
+        self.exact_translation_for(active_slug)
             .or_else(|| self.translations.first())
     }
 }
@@ -253,6 +261,21 @@ mod tests {
             .expect("verse should exist");
 
         assert_eq!(verse.translations.len(), 2);
+    }
+
+    #[test]
+    fn exact_translation_for_should_not_fallback_to_other_translation() {
+        let store = VerseStore::from_normalized_texts(
+            &sample_text("he", TextDirection::Rtl, "בְּרֵאשִׁית"),
+            &[sample_text("en", TextDirection::Ltr, "In the beginning")],
+            &Config::default(),
+        )
+        .expect("store should load");
+        let verse = store
+            .verse_for_reference(&Reference::new("Genesis", 1, 1))
+            .expect("verse should exist");
+
+        assert_eq!(verse.exact_translation_for("missing-version"), None);
     }
 
     fn sample_text(language: &str, direction: TextDirection, text: &str) -> NormalizedText {

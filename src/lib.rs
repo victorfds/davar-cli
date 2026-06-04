@@ -14,6 +14,8 @@ pub mod weekly;
 
 use std::io::{self, BufRead, Write};
 
+use rand::Rng;
+
 use cli::{
     Cli, Command, ConfigClearTranslationArgs, ConfigSetTranslationArgs, HelpTopic, SetupArgs,
     ShowArgs,
@@ -344,13 +346,15 @@ fn display_selected_verse(
 ) -> Result<RunOutput, DavarError> {
     let mut config = Config::load_or_default()?;
     config.apply_show_overrides(style, args.mode);
-    apply_automatic_mode_translation(&mut config, args.reference.is_none());
+    let automatic_mode = args.reference.is_none();
+    apply_automatic_mode_translation(&mut config, automatic_mode);
     let store = VerseStore::load(&config)?;
     let mut warnings = Vec::new();
+    let translation_filter = automatic_translation_filter(&config, automatic_mode);
     let verse_index = if let Some(reference) = args.reference {
         store.index_for_reference(&reference)?
     } else {
-        selected_index_for_mode(&store, config.display_mode)?
+        selected_index_for_mode(&store, config.display_mode, translation_filter)?
     };
     let verse = store
         .verse_at(verse_index)
@@ -389,12 +393,44 @@ fn apply_automatic_mode_translation(config: &mut Config, automatic: bool) {
     }
 }
 
-fn selected_index_for_mode(store: &VerseStore, mode: DisplayMode) -> Result<usize, DavarError> {
-    match mode {
-        DisplayMode::Random => store.random_index(),
-        DisplayMode::Sequential => next_sequential_index(store),
-        DisplayMode::Weekly => next_weekly_index(store),
+fn automatic_translation_filter(config: &Config, automatic: bool) -> Option<&str> {
+    if !automatic {
+        return None;
     }
+
+    let slug = config.active_translation.trim();
+    (!slug.is_empty()).then_some(slug)
+}
+
+fn selected_index_for_mode(
+    store: &VerseStore,
+    mode: DisplayMode,
+    translation_slug: Option<&str>,
+) -> Result<usize, DavarError> {
+    match mode {
+        DisplayMode::Random => random_index_for_mode(store, translation_slug),
+        DisplayMode::Sequential => next_sequential_index(store, translation_slug),
+        DisplayMode::Weekly => next_weekly_index(store, translation_slug),
+    }
+}
+
+fn random_index_for_mode(
+    store: &VerseStore,
+    translation_slug: Option<&str>,
+) -> Result<usize, DavarError> {
+    let Some(slug) = translation_slug else {
+        return store.random_index();
+    };
+
+    let indices = indices_with_translation(store, 0..store.len(), slug);
+    let Some(index) = random_index_from_indices(&indices) else {
+        return Err(missing_translation_coverage_error(
+            DisplayMode::Random,
+            slug,
+        ));
+    };
+
+    Ok(index)
 }
 
 fn initial_reader_index(
@@ -418,16 +454,36 @@ fn reader_index_from_state(store: &VerseStore, state: &AppState) -> Option<usize
     store.index_for_reference(&reference).ok()
 }
 
-fn next_sequential_index(store: &VerseStore) -> Result<usize, DavarError> {
+fn next_sequential_index(
+    store: &VerseStore,
+    translation_slug: Option<&str>,
+) -> Result<usize, DavarError> {
     let mut state = AppState::load_or_default()?;
-    let index = state.sequential_index % store.len();
-    state.sequential_index = (index + 1) % store.len();
+    let indices = automatic_mode_indices(store, DisplayMode::Sequential, translation_slug)?;
+    let index = next_sequential_index_from_indices(&mut state, &indices)?;
     state.save()?;
 
     Ok(index)
 }
 
-fn next_weekly_index(store: &VerseStore) -> Result<usize, DavarError> {
+fn next_sequential_index_from_indices(
+    state: &mut AppState,
+    indices: &[usize],
+) -> Result<usize, DavarError> {
+    if indices.is_empty() {
+        return Err(DavarError::EmptyDataset);
+    }
+
+    let position = state.sequential_index % indices.len();
+    state.sequential_index = (position + 1) % indices.len();
+
+    Ok(indices[position])
+}
+
+fn next_weekly_index(
+    store: &VerseStore,
+    translation_slug: Option<&str>,
+) -> Result<usize, DavarError> {
     let mut state = AppState::load_or_default()?;
     let range = match weekly::fetch_weekly_reading(&Config::load_or_default()?) {
         Ok(reading) => {
@@ -452,12 +508,71 @@ fn next_weekly_index(store: &VerseStore) -> Result<usize, DavarError> {
             state.weekly_ref.as_deref().unwrap_or("unknown")
         )));
     }
+    let indices =
+        filter_indices_for_translation(store, indices, DisplayMode::Weekly, translation_slug)?;
 
     let index = indices[state.weekly_index % indices.len()];
     state.weekly_index = (state.weekly_index + 1) % indices.len();
     state.save()?;
 
     Ok(index)
+}
+
+fn automatic_mode_indices(
+    store: &VerseStore,
+    mode: DisplayMode,
+    translation_slug: Option<&str>,
+) -> Result<Vec<usize>, DavarError> {
+    filter_indices_for_translation(store, 0..store.len(), mode, translation_slug)
+}
+
+fn filter_indices_for_translation<I>(
+    store: &VerseStore,
+    indices: I,
+    mode: DisplayMode,
+    translation_slug: Option<&str>,
+) -> Result<Vec<usize>, DavarError>
+where
+    I: IntoIterator<Item = usize>,
+{
+    let Some(slug) = translation_slug else {
+        return Ok(indices.into_iter().collect());
+    };
+
+    let covered = indices_with_translation(store, indices, slug);
+    if covered.is_empty() {
+        return Err(missing_translation_coverage_error(mode, slug));
+    }
+
+    Ok(covered)
+}
+
+fn indices_with_translation<I>(store: &VerseStore, indices: I, slug: &str) -> Vec<usize>
+where
+    I: IntoIterator<Item = usize>,
+{
+    indices
+        .into_iter()
+        .filter(|&index| {
+            store
+                .verse_at(index)
+                .is_some_and(|verse| verse.has_translation(slug))
+        })
+        .collect()
+}
+
+fn random_index_from_indices(indices: &[usize]) -> Option<usize> {
+    if indices.is_empty() {
+        return None;
+    }
+
+    Some(indices[rand::thread_rng().gen_range(0..indices.len())])
+}
+
+fn missing_translation_coverage_error(mode: DisplayMode, slug: &str) -> DavarError {
+    DavarError::InvalidCli(format!(
+        "translation `{slug}` does not cover any verses available for {mode} mode"
+    ))
 }
 
 fn indices_for_range(store: &VerseStore, range: &ReferenceRange) -> Vec<usize> {
@@ -506,14 +621,16 @@ fn empty_output() -> RunOutput {
 #[cfg(test)]
 mod tests {
     use crate::{
-        apply_automatic_mode_translation,
+        app::ContentMode,
+        apply_automatic_mode_translation, automatic_translation_filter,
         cli::{Cli, Command},
         config::{Config, ModeTranslationConfig, TranslationConfig},
         data::VerseStore,
-        format_installed_translations, reader_index_from_state, selected_index_for_mode,
+        filter_indices_for_translation, format_installed_translations, indices_for_range,
+        next_sequential_index_from_indices, reader_index_from_state, selected_index_for_mode,
         state::AppState,
         texts::{NormalizedBook, NormalizedChapter, NormalizedText, NormalizedVerse},
-        verse::{DisplayMode, Reference, TextDirection, TextScope},
+        verse::{parse_reference_range, DisplayMode, Reference, TextDirection, TextScope},
     };
 
     #[test]
@@ -614,6 +731,17 @@ mod tests {
     }
 
     #[test]
+    fn automatic_translation_filter_should_apply_when_source_only() {
+        let config = Config {
+            active_translation: "jps".to_owned(),
+            content_mode: ContentMode::Source,
+            ..Config::default()
+        };
+
+        assert_eq!(automatic_translation_filter(&config, true), Some("jps"));
+    }
+
+    #[test]
     fn selected_index_for_mode_should_return_random_index() {
         let store = VerseStore::from_normalized_texts(
             &sample_text("he", TextDirection::Rtl),
@@ -622,10 +750,79 @@ mod tests {
         )
         .expect("store should load");
 
-        let index = selected_index_for_mode(&store, DisplayMode::Random)
+        let index = selected_index_for_mode(&store, DisplayMode::Random, None)
             .expect("random index should exist");
 
         assert_eq!(index, 0);
+    }
+
+    #[test]
+    fn selected_index_for_mode_should_limit_random_to_translation_coverage() {
+        let store = VerseStore::from_normalized_texts(
+            &sample_texts("he", TextDirection::Rtl, &["first", "second"]),
+            &[sample_texts("en", TextDirection::Ltr, &["", "covered"])],
+            &Config::default(),
+        )
+        .expect("store should load");
+
+        let index = selected_index_for_mode(&store, DisplayMode::Random, Some("en-version"))
+            .expect("covered random index should exist");
+
+        assert_eq!(index, 1);
+    }
+
+    #[test]
+    fn selected_index_for_mode_should_error_when_translation_has_no_coverage() {
+        let store = VerseStore::from_normalized_texts(
+            &sample_texts("he", TextDirection::Rtl, &["first", "second"]),
+            &[sample_texts("en", TextDirection::Ltr, &["", ""])],
+            &Config::default(),
+        )
+        .expect("store should load");
+
+        let error = selected_index_for_mode(&store, DisplayMode::Random, Some("en-version"))
+            .expect_err("missing coverage should fail");
+
+        assert!(error.to_string().contains("does not cover any verses"));
+    }
+
+    #[test]
+    fn next_sequential_index_from_indices_should_advance_through_covered_indices() {
+        let mut state = AppState::default();
+        let indices = [2, 5];
+
+        let first = next_sequential_index_from_indices(&mut state, &indices)
+            .expect("first index should resolve");
+        let second = next_sequential_index_from_indices(&mut state, &indices)
+            .expect("second index should resolve");
+
+        assert_eq!((first, second, state.sequential_index), (2, 5, 0));
+    }
+
+    #[test]
+    fn filter_indices_for_translation_should_limit_weekly_range_to_coverage() {
+        let store = VerseStore::from_normalized_texts(
+            &sample_texts("he", TextDirection::Rtl, &["first", "second", "third"]),
+            &[sample_texts(
+                "en",
+                TextDirection::Ltr,
+                &["", "covered", "covered"],
+            )],
+            &Config::default(),
+        )
+        .expect("store should load");
+        let range = parse_reference_range("Genesis 1:1-1:2").expect("range should parse");
+        let indices = indices_for_range(&store, &range);
+
+        let covered = filter_indices_for_translation(
+            &store,
+            indices,
+            DisplayMode::Weekly,
+            Some("en-version"),
+        )
+        .expect("covered weekly range should resolve");
+
+        assert_eq!(covered, vec![1]);
     }
 
     #[test]

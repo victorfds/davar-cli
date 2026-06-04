@@ -360,10 +360,46 @@ fn visual_order_rtl_line(line: &str) -> String {
 }
 
 fn restore_masoretic_marker_order(line: &str) -> String {
-    line.replace(")פ(", "(פ)")
+    let line = line
+        .replace(")פ(", "(פ)")
         .replace(")ס(", "(ס)")
         .replace("}פ{", "(פ)")
-        .replace("}ס{", "(ס)")
+        .replace("}ס{", "(ס)");
+
+    restore_rtl_bracket_order(&line)
+}
+
+fn restore_rtl_bracket_order(line: &str) -> String {
+    let mut restored = String::with_capacity(line.len());
+    let mut characters = line.chars();
+
+    while let Some(character) = characters.next() {
+        if character != ']' {
+            restored.push(character);
+            continue;
+        }
+
+        let mut bracketed = String::new();
+        let mut found_open = false;
+        for next in characters.by_ref() {
+            if next == '[' {
+                found_open = true;
+                break;
+            }
+            bracketed.push(next);
+        }
+
+        if found_open {
+            restored.push('[');
+            restored.push_str(&bracketed);
+            restored.push(']');
+        } else {
+            restored.push(']');
+            restored.push_str(&bracketed);
+        }
+    }
+
+    restored
 }
 
 fn wrap_words(text: &str, max_width: usize, split_long_words: bool) -> Vec<String> {
@@ -631,6 +667,23 @@ mod tests {
 
         assert!(lines[0].contains("(ס)"));
         assert!(!lines[0].contains(")ס("));
+    }
+
+    #[test]
+    fn render_text_rtl_should_keep_mam_marker_readable_when_braced() {
+        let lines = render_text_rtl("יָבְשָׁה הָאָרֶץ׃ {ס}", 40);
+
+        assert!(lines[0].contains("(ס)"));
+        assert!(!lines[0].contains("}ס{"));
+    }
+
+    #[test]
+    fn render_text_rtl_should_keep_hebrew_variant_brackets_readable() {
+        let lines = render_text_rtl("הוצא [הַיְצֵא] אִתָּךְ", 80);
+        let output = lines.join("\n");
+
+        assert!(output.contains("[אֵצְיַה]"));
+        assert!(!output.contains("]אֵצְיַה["));
     }
 
     #[test]
